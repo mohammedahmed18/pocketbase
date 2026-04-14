@@ -4,10 +4,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
-
-var columnifyRemoveRegex = regexp.MustCompile(`[^\w\.\*\-\_\@\#]+`)
-var snakecaseSplitRegex = regexp.MustCompile(`[\W_]+`)
 
 // UcFirst converts the first character of a string into uppercase.
 func UcFirst(str string) string {
@@ -15,14 +13,42 @@ func UcFirst(str string) string {
 		return ""
 	}
 
-	s := []rune(str)
+	r, size := utf8.DecodeRuneInString(str)
+	if r == utf8.RuneError {
+		return str
+	}
 
-	return string(unicode.ToUpper(s[0])) + string(s[1:])
+	upper := unicode.ToUpper(r)
+	if upper == r {
+		return str // already uppercase, no allocation needed
+	}
+
+	return string(upper) + str[size:]
+}
+
+// isColumnifyAllowed reports whether c is a valid db identifier character:
+// word characters (\w), '.', '*', '-', '_', '@', '#'.
+func isColumnifyAllowed(c rune) bool {
+	if c == '.' || c == '*' || c == '-' || c == '_' || c == '@' || c == '#' {
+		return true
+	}
+	// \w equivalent: letters, digits, underscore (underscore already handled above)
+	return unicode.IsLetter(c) || unicode.IsDigit(c)
 }
 
 // Columnify strips invalid db identifier characters.
 func Columnify(str string) string {
-	return columnifyRemoveRegex.ReplaceAllString(str, "")
+	var b strings.Builder
+	b.Grow(len(str))
+	for _, c := range str {
+		if isColumnifyAllowed(c) {
+			b.WriteRune(c)
+		}
+	}
+	if b.Len() == len(str) {
+		return str // no characters were stripped, avoid allocation
+	}
+	return b.String()
 }
 
 // Sentenize converts and normalizes string into a sentence.
@@ -53,35 +79,54 @@ func Sanitize(str string, removePattern string) (string, error) {
 	return exp.ReplaceAllString(str, ""), nil
 }
 
+// isWordChar reports whether c is a word character (letter or digit).
+// Underscore is intentionally excluded as it is treated as a separator.
+func isWordChar(c rune) bool {
+	return unicode.IsLetter(c) || unicode.IsDigit(c)
+}
+
 // Snakecase removes all non word characters and converts any english text into a snakecase.
 // "ABBREVIATIONS" are preserved, eg. "myTestDB" will become "my_test_db".
 func Snakecase(str string) string {
 	var result strings.Builder
+	result.Grow(len(str) + 4) // slight over-estimate for underscores
 
-	// split at any non word character and underscore
-	words := snakecaseSplitRegex.Split(str, -1)
+	var prevWasWord bool
+	var prevWasUpper bool
+	var prevRune rune
 
-	for _, word := range words {
-		if word == "" {
+	for _, c := range str {
+		if !isWordChar(c) {
+			// non-word character (includes underscore) acts as separator
+			if prevWasWord {
+				prevWasWord = false
+			}
+			prevWasUpper = false
+			prevRune = c
 			continue
 		}
 
-		if result.Len() > 0 {
-			result.WriteString("_")
-		}
+		isUpper := unicode.IsUpper(c)
 
-		for i, c := range word {
-			if unicode.IsUpper(c) && i > 0 &&
-				// is not a following uppercase character
-				!unicode.IsUpper(rune(word[i-1])) {
-				result.WriteString("_")
+		if !prevWasWord {
+			// first word char after a separator or start
+			if result.Len() > 0 {
+				result.WriteByte('_')
 			}
-
-			result.WriteRune(c)
+		} else if isUpper && !prevWasUpper {
+			// camelCase boundary: lowercase->uppercase
+			result.WriteByte('_')
 		}
+
+		result.WriteRune(unicode.ToLower(c))
+		prevWasWord = true
+		prevWasUpper = isUpper
+		prevRune = c
 	}
 
-	return strings.ToLower(result.String())
+	_ = prevRune // suppress unused variable warning
+
+	return result.String()
 }
 
 // Camelize converts the provided string to its "CamelCased" version
@@ -92,6 +137,7 @@ func Snakecase(str string) string {
 //	inflector.Camelize("send_email") // "SendEmail"
 func Camelize(str string) string {
 	var result strings.Builder
+	result.Grow(len(str))
 
 	var isPrevSpecial bool
 
